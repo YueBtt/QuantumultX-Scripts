@@ -8,10 +8,11 @@ const SUPABASE_URL = "https://spuoimtqofhbdzosrbng.supabase.co";
 const ANON_KEY = "sb_publishable_AzEVhLuIj1nSMwZvIgKw7A__Y3Ghdtl";
 
 // 多国独立出口节点池（优先读 QX 本地 $prefs 的 ez_node_pool，未配置则使用内置跨国节点池）
-// 每个账号分配独立国家/机房节点，彻底解决同出口 IP 触发 ip_limit_reached 限流
+// 每个账号分配独立国家/机房节点，彻底解决同出口 IP 触发 ip_limit_reached 限流 & 单节点抽风
 const DEFAULT_NODE_POOL = [
     "🇦🇺 悉尼 | AWS 1.7G VLESS-Vision 零拷贝",
-    "🇺🇸 Instabox 4核8G美国纯血",
+    "🇦🇺 悉尼 | AWS 1.7G SS-2022 保底专线",
+    "🇸🇪 瑞典-AWS直连",
     "🇭🇰香港 01 | 高级专线",
     "🇯🇵日本 01 | 高级专线",
     "🇸🇬Singapore 01",
@@ -28,7 +29,6 @@ const DEFAULT_NODE_POOL = [
     "🇨🇳台湾1",
     "🇸🇬新加坡1",
     "🇫🇷法国",
-    "🇮🇹意大利",
     "🇹🇭泰国"
 ];
 
@@ -101,10 +101,12 @@ function isTokenValid(token) {
     }
 }
 
-// 登录换票（带重试机制，带错误详情提取）
-function loginAccountWithRetry(acc, callback, retryCount = 0) {
+// 登录换票（带多节点容灾切换，彻底防单节点 TLS EOF / 抽风导致全军覆没）
+function loginAccountWithRetry(acc, callback, retryCount = 0, nodeIndex = 0) {
     const loginUrl = `${SUPABASE_URL}/auth/v1/token?grant_type=password`;
     const fakeIp = getRandomIP();
+    const pool = getNodePool();
+    const currentPolicy = pool.length > 0 ? pool[(nodeIndex + retryCount * 3) % pool.length] : null;
     const options = {
         url: loginUrl,
         method: "POST",
@@ -120,6 +122,9 @@ function loginAccountWithRetry(acc, callback, retryCount = 0) {
             password: acc.password
         })
     };
+    if (currentPolicy) {
+        options.opts = { policy: currentPolicy };
+    }
 
     $task.fetch(options).then(
         response => {
@@ -130,29 +135,29 @@ function loginAccountWithRetry(acc, callback, retryCount = 0) {
                     if (acc.name === "主号") {
                         $prefs.setValueForKey(b.access_token, "ezcomplete_token");
                     }
-                    console.log(`[EZCompleteUI] 账号【${acc.name}】登录换票成功！`);
+                    console.log(`[EZCompleteUI] 账号【${acc.name}】登录换票成功！[${currentPolicy || "默认"}]`);
                     callback(b.access_token);
                     return;
                 }
             } catch (e) {}
 
-            if (retryCount < 2) {
-                const delayMs = (retryCount + 1) * 2000;
-                console.log(`[EZCompleteUI] 账号【${acc.name}】登录响应解析异常 (${response.body})，${delayMs/1000}s 后重试...`);
-                setTimeout(() => loginAccountWithRetry(acc, callback, retryCount + 1), delayMs);
+            if (retryCount < 4) {
+                const delayMs = 1500;
+                console.log(`[EZCompleteUI] 账号【${acc.name}】节点[${currentPolicy || "默认"}]登录响应异常 (${response.body})，${delayMs/1000}s 后切新节点重试 (${retryCount + 1}/4)...`);
+                setTimeout(() => loginAccountWithRetry(acc, callback, retryCount + 1, nodeIndex), delayMs);
             } else {
-                console.log(`[EZCompleteUI] 账号【${acc.name}】连续 3 次登录失败: ${response.body}`);
+                console.log(`[EZCompleteUI] 账号【${acc.name}】连续换 5 节点登录失败: ${response.body}`);
                 callback(null);
             }
         },
         err => {
             const errStr = typeof err === "object" ? JSON.stringify(err) : String(err);
-            if (retryCount < 2) {
-                const delayMs = (retryCount + 1) * 2000;
-                console.log(`[EZCompleteUI] 账号【${acc.name}】登录网络抖动 (${errStr})，${delayMs/1000}s 后重试...`);
-                setTimeout(() => loginAccountWithRetry(acc, callback, retryCount + 1), delayMs);
+            if (retryCount < 4) {
+                const delayMs = 1500;
+                console.log(`[EZCompleteUI] 账号【${acc.name}】节点[${currentPolicy || "默认"}]登录网络抖动 (${errStr})，${delayMs/1000}s 后切新节点重试 (${retryCount + 1}/4)...`);
+                setTimeout(() => loginAccountWithRetry(acc, callback, retryCount + 1, nodeIndex), delayMs);
             } else {
-                console.log(`[EZCompleteUI] 账号【${acc.name}】连续 3 次登录网络错误: ${errStr}`);
+                console.log(`[EZCompleteUI] 账号【${acc.name}】连续换 5 节点登录网络错误: ${errStr}`);
                 callback(null);
             }
         }
@@ -160,7 +165,7 @@ function loginAccountWithRetry(acc, callback, retryCount = 0) {
 }
 
 // 获取有效 Token：优先读本地缓存，有效直接用；失效才走登录
-function getValidToken(acc, callback) {
+function getValidToken(acc, callback, nodeIndex = 0) {
     let tok = $prefs.valueForKey(acc.key_token);
     if (!tok && acc.name === "主号") {
         tok = $prefs.valueForKey("ezcomplete_token");
@@ -171,7 +176,7 @@ function getValidToken(acc, callback) {
         callback(tok);
     } else {
         console.log(`[EZCompleteUI] 账号【${acc.name}】Token缺失或已过期，发起实时登录换票...`);
-        loginAccountWithRetry(acc, callback);
+        loginAccountWithRetry(acc, callback, 0, nodeIndex);
     }
 }
 
@@ -338,7 +343,7 @@ if (ACCOUNTS.length === 0) {
                     completed++;
                     if (completed === ACCOUNTS.length) finishAll(results);
                 }, 0, false, idx);
-            });
+            }, idx);
         }, staggerDelay);
     });
 }
